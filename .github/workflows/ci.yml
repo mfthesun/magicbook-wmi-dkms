@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validation tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - name: Check Python helper syntax
+        run: python3 -m py_compile helper/honor-dra-helper.py
+      - name: Check shell scripts
+        run: |
+          bash -n install.sh
+          shellcheck -S error install.sh
+      - name: Repository hygiene check
+        run: |
+          if git ls-files | grep -q '\.ko$'; then
+            echo "ERROR: kernel build artifact tracked in git index"
+            exit 1
+          fi
+
+  kernel-build:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel headers and build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential linux-headers-generic
+      - name: Build huawei-wmi-dra-0.6 module
+        run: |
+          KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)"
+          echo "Building against kernel headers: $KVER"
+          make -C huawei-wmi-dra-0.6 KVER="$KVER"
