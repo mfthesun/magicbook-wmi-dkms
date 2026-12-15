@@ -38,13 +38,14 @@ def log(*a):
 
 def load_conf(path="/etc/honor-dra-helper.conf"):
     try:
-        for line in open(path):
-            line = line.split("#", 1)[0].strip()
-            if "=" in line:
-                k, v = (x.strip() for x in line.split("=", 1))
-                if k in CONF:
-                    CONF[k] = type(CONF[k])(v)
-    except FileNotFoundError:
+        with open(path) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    if k in CONF:
+                        CONF[k] = type(CONF[k])(v)
+    except (FileNotFoundError, ValueError):
         pass
 
 
@@ -135,13 +136,17 @@ def backlight_loop():
 
 def find_input(name):
     block = {}
-    for line in open("/proc/bus/input/devices"):
-        if line.startswith("N: Name="):
-            block = {"name": line.split("=", 1)[1].strip().strip('"')}
-        elif line.startswith("H: Handlers=") and block.get("name") == name:
-            for h in line.split("=", 1)[1].split():
-                if h.startswith("event"):
-                    return "/dev/input/" + h
+    try:
+        with open("/proc/bus/input/devices") as f:
+            for line in f:
+                if line.startswith("N: Name="):
+                    block = {"name": line.split("=", 1)[1].strip().strip('"')}
+                elif line.startswith("H: Handlers=") and block.get("name") == name:
+                    for h in line.split("=", 1)[1].split():
+                        if h.startswith("event"):
+                            return "/dev/input/" + h
+    except OSError:
+        return None
     return None
 
 
