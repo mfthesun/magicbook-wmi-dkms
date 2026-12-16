@@ -680,7 +680,8 @@ static void huawei_wmi_kbd_led_setup(struct device *dev)
 	huawei->kbd_cdev.max_brightness = 2;
 	huawei->kbd_cdev.brightness_set_blocking = huawei_wmi_kbd_led_set;
 	huawei->kbd_cdev.brightness_get = huawei_wmi_kbd_led_get;
-	huawei->kbd_cdev.flags = LED_BRIGHT_HW_CHANGED | LED_CORE_SUSPENDRESUME;
+	huawei->kbd_cdev.flags = LED_BRIGHT_HW_CHANGED | LED_CORE_SUSPENDRESUME |
+				 LED_RETAIN_AT_SHUTDOWN;
 	huawei->kbd_cdev.groups = huawei_wmi_kbd_groups;
 
 	if (!devm_led_classdev_register(dev, &huawei->kbd_cdev))
