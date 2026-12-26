@@ -1,0 +1,578 @@
+#!/usr/bin/python3
+"""magicbook-ctl: cross-DE CLI (GNOME, KDE Plasma, Sway, Hyprland, X11, TTY)
+for HONOR MagicBook / Huawei MateBook hardware controls."""
+
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+LED_DIR = "/sys/class/leds/platform::kbd_backlight"
+WMI_DIR = "/sys/devices/platform/huawei-wmi"
+PROFILE_PATH = "/sys/firmware/acpi/platform_profile"
+PROFILE_CHOICES_PATH = "/sys/firmware/acpi/platform_profile_choices"
+
+IS_RU = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").startswith("ru")
+
+BATTERY_PRESETS = {
+    "home": (40, 70),
+    "office": (70, 90),
+    "travel": (95, 100),
+    "full": (0, 100),
+}
+
+EE_PRESETS = {
+    "standard": "Honor MagicBook Pro 16 Reconstructed - Standard",
+    "cinema": "Honor MagicBook Pro 16 Reconstructed - Cinema",
+    "music": "Honor MagicBook Pro 16 Reconstructed - Music",
+    "night": "Honor MagicBook Pro 16 Reconstructed - Night",
+}
+
+
+def rd(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rd_int(path, default=None):
+    val = rd(path, None)
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+def rd_float(path, default=None):
+    val = rd(path, None)
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except ValueError:
+        return default
+
+
+def wr(path, value):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{value}\n")
+    except PermissionError:
+        msg = (
+            f"Нет прав на запись в {path}. Проверьте udev-правило 90-honor-dra-kbd.rules "
+            f"(группа input) или запустите с sudo."
+            if IS_RU
+            else f"Permission denied writing {path}. Check udev rule 90-honor-dra-kbd.rules "
+            f"(input group) or run with sudo."
+        )
+        print(msg, file=sys.stderr)
+        sys.exit(2)
+    except OSError as e:
+        print(f"Error writing {path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def parse_timeout(text):
+    m = re.match(r"^(\d+)([smhd]?)$", str(text).strip())
+    if not m:
+        return None
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2) or "s"]
+    return int(m.group(1)) * mult
+
+
+def find_battery_dir():
+    for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        if os.path.isdir(d):
+            return d
+    return "/sys/class/power_supply/BAT0"
+
+
+def find_hwmon_fans():
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if rd(f"{d}/name") in ("huawei_wmi", "honor_fmi"):
+            f1 = rd_int(f"{d}/fan1_input")
+            f2 = rd_int(f"{d}/fan2_input")
+            if f1 is not None:
+                return {"fan1": f1, "fan2": f2}
+    return None
+
+
+def find_temps():
+    cpu_c = None
+    ssd_c = None
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name = rd(f"{d}/name", "")
+        if cpu_c is None and name == "coretemp":
+            for i in range(1, 17):
+                if rd(f"{d}/temp{i}_label") == "Package id 0":
+                    raw = rd_int(f"{d}/temp{i}_input")
+                    if raw is not None:
+                        cpu_c = round(raw / 1000)
+                    break
+            if cpu_c is None:
+                raw = rd_int(f"{d}/temp1_input")
+                if raw is not None:
+                    cpu_c = round(raw / 1000)
+        elif ssd_c is None and name == "nvme":
+            raw = rd_int(f"{d}/temp1_input")
+            if raw is not None:
+                ssd_c = round(raw / 1000)
+    if cpu_c is None:
+        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            if rd(f"{z}/type") == "x86_pkg_temp":
+                raw = rd_int(f"{z}/temp")
+                if raw is not None:
+                    cpu_c = round(raw / 1000)
+                break
+    return {"cpu_c": cpu_c, "ssd_c": ssd_c}
+
+
+def find_als_lux():
+    for p in sorted(glob.glob("/sys/bus/iio/devices/iio:device*/name")):
+        if "als" in (rd(p, "") or "").lower():
+            d = os.path.dirname(p)
+            raw = rd_float(f"{d}/in_illuminance_raw")
+            if raw is not None:
+                scale = rd_float(f"{d}/in_illuminance_scale", 1.0) or 1.0
+                offset = rd_float(f"{d}/in_illuminance_offset", 0.0) or 0.0
+                return round(max(0.0, (raw + offset) * scale), 1)
+    return None
+
+
+def find_camera_auth():
+    fallback = None
+    for d in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        base = os.path.basename(d)
+        if ":" in base:
+            continue
+        vid = (rd(f"{d}/idVendor", "") or "").lower()
+        if not vid or vid == "1d6b":
+            continue
+        auth = f"{d}/authorized"
+        if not os.path.exists(auth):
+            continue
+        pid = (rd(f"{d}/idProduct", "") or "").lower()
+        prod = rd(f"{d}/product", "") or ""
+        if vid == "3277" and pid == "009f":
+            return auth
+        if fallback is None and re.search(r"camera|webcam", prod, re.I):
+            fallback = auth
+    return fallback
+
+
+def find_easyeffects():
+    home = os.path.expanduser("~")
+    xdg_data = os.environ.get("XDG_DATA_HOME", os.path.join(home, ".local/share"))
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", os.path.join(home, ".config"))
+    candidates = [
+        (
+            f"{home}/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output",
+            f"{home}/.var/app/com.github.wwmm.easyeffects/config/easyeffects/db/easyeffectsrc",
+            ["flatpak", "run", "com.github.wwmm.easyeffects"],
+        ),
+        (
+            f"{xdg_data}/easyeffects/output",
+            f"{xdg_cfg}/easyeffects/db/easyeffectsrc",
+            ["easyeffects"],
+        ),
+        (
+            f"{xdg_cfg}/easyeffects/output",
+            f"{xdg_cfg}/easyeffects/db/easyeffectsrc",
+            ["easyeffects"],
+        ),
+    ]
+    for pdir, cfg, cmd in candidates:
+        found = []
+        for short, full in EE_PRESETS.items():
+            if os.path.exists(f"{pdir}/{full}.json"):
+                found.append(short)
+        if len(found) >= 2:
+            active = None
+            txt = rd(cfg, "") or ""
+            for line in txt.splitlines():
+                t = line.strip()
+                if t.startswith("lastLoadedOutputPreset="):
+                    val = t.split("=", 1)[1].strip()
+                    active = next((k for k, v in EE_PRESETS.items() if v == val), None)
+                    break
+            return {"cmd": cmd, "presets": found, "active": active}
+    return None
+
+
+def probe_display_kscreen():
+    if not shutil.which("kscreen-doctor"):
+        return None
+    try:
+        r = subprocess.run(["kscreen-doctor", "-j"], capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            return None
+        outputs = [o for o in json.loads(r.stdout).get("outputs", []) if o.get("enabled")]
+        if not outputs:
+            return None
+        out = next((o for o in outputs if str(o.get("name", "")).startswith("eDP")), outputs[0])
+        cur_id = str(out.get("currentModeId", ""))
+        modes = out.get("modes", [])
+        cur_mode = next((m for m in modes if str(m.get("id")) == cur_id), None)
+        if not cur_mode:
+            return None
+        cur_size = cur_mode.get("size")
+        by_hz = {}
+        for m in modes:
+            if m.get("size") == cur_size:
+                hz = round(float(m.get("refreshRate", 0)))
+                mid = str(m.get("id"))
+                if hz not in by_hz or mid == cur_id:
+                    by_hz[hz] = mid
+        return {
+            "backend": "kscreen-doctor",
+            "output": out["name"],
+            "current_hz": round(float(cur_mode.get("refreshRate", 0))),
+            "modes": {str(hz): mid for hz, mid in sorted(by_hz.items())},
+        }
+    except Exception:
+        return None
+
+
+def probe_display_mutter():
+    try:
+        from gi.repository import Gio
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        state = bus.call_sync(
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig",
+            "GetCurrentState",
+            None, None, Gio.DBusCallFlags.NONE, -1, None,
+        )
+        _serial, monitors, _lm, _props = state.unpack()
+        if not monitors:
+            return None
+        mon = next((m for m in monitors if m[0][0].startswith("eDP")), monitors[0])
+        cur_mode = next((m for m in mon[1] if m[6].get("is-current")), None)
+        if not cur_mode:
+            return None
+        cw, ch, cur_rate = cur_mode[1], cur_mode[2], cur_mode[3]
+        want_vrr = cur_mode[6].get("refresh-rate-mode") == "variable"
+        by_hz = {}
+        for m in mon[1]:
+            if m[1] == cw and m[2] == ch and (m[6].get("refresh-rate-mode") == "variable") == want_vrr:
+                hz = round(m[3])
+                if hz not in by_hz or m[6].get("is-current"):
+                    by_hz[hz] = m[0]
+        return {
+            "backend": "mutter",
+            "output": mon[0][0],
+            "current_hz": round(cur_rate),
+            "modes": {str(hz): mid for hz, mid in sorted(by_hz.items())},
+        }
+    except Exception:
+        return None
+
+
+def probe_display():
+    return probe_display_kscreen() or probe_display_mutter()
+
+
+def collect_status():
+    kbd_b = rd_int(f"{LED_DIR}/brightness")
+    kbd_max = rd_int(f"{LED_DIR}/max_brightness")
+    kbd_auto = rd_int(f"{LED_DIR}/auto_mode")
+    timeout_raw = rd(f"{LED_DIR}/stop_timeout")
+    timeout_sec = parse_timeout(timeout_raw) if timeout_raw is not None else None
+    if kbd_auto == 1:
+        kbd_mode = "auto"
+    elif kbd_b is None:
+        kbd_mode = None
+    elif kbd_max and kbd_b >= kbd_max:
+        kbd_mode = "high"
+    elif kbd_b > 0:
+        kbd_mode = "low"
+    else:
+        kbd_mode = "off"
+
+    thresh_raw = rd(f"{WMI_DIR}/charge_control_thresholds")
+    thresh = None
+    if thresh_raw:
+        parts = thresh_raw.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            thresh = {"start": int(parts[0]), "end": int(parts[1])}
+
+    bat_dir = find_battery_dir()
+    full = rd_float(f"{bat_dir}/energy_full") or rd_float(f"{bat_dir}/charge_full")
+    design = rd_float(f"{bat_dir}/energy_full_design") or rd_float(f"{bat_dir}/charge_full_design")
+    health_pct = min(100, round(full / design * 100)) if full and design and design > 0 else None
+    p_now = rd_float(f"{bat_dir}/power_now")
+    c_now = rd_float(f"{bat_dir}/current_now")
+    v_now = rd_float(f"{bat_dir}/voltage_now")
+    watts = None
+    if p_now is not None:
+        watts = round(abs(p_now) / 1e6, 1)
+    elif c_now is not None and v_now is not None:
+        watts = round(abs(c_now) * abs(v_now) / 1e12, 1)
+
+    cam_path = find_camera_auth()
+    ee = find_easyeffects()
+    choices_raw = rd(PROFILE_CHOICES_PATH, "") or ""
+    fn_lock_val = rd_int(f"{WMI_DIR}/fn_lock_state")
+
+    return {
+        "kbd": {
+            "available": os.path.exists(f"{LED_DIR}/brightness"),
+            "mode": kbd_mode,
+            "brightness": kbd_b,
+            "max_brightness": kbd_max,
+            "auto_mode": bool(kbd_auto) if kbd_auto is not None else None,
+            "timeout_sec": timeout_sec,
+        },
+        "fn_lock": bool(fn_lock_val) if fn_lock_val is not None else None,
+        "battery": {
+            "thresholds": thresh,
+            "capacity": rd_int(f"{bat_dir}/capacity"),
+            "status": rd(f"{bat_dir}/status"),
+            "health_pct": health_pct,
+            "cycles": rd_int(f"{bat_dir}/cycle_count"),
+            "watts": watts,
+        },
+        "fans": find_hwmon_fans(),
+        "temps": find_temps(),
+        "als_lux": find_als_lux(),
+        "camera": {
+            "available": cam_path is not None,
+            "enabled": rd_int(cam_path) == 1 if cam_path else None,
+        },
+        "profile": {
+            "current": rd(PROFILE_PATH),
+            "choices": choices_raw.split() if choices_raw else [],
+        },
+        "audio": (
+            {"presets": ee["presets"], "active": ee["active"]}
+            if ee
+            else None
+        ),
+        "display": probe_display(),
+    }
+
+
+def print_status_human(st):
+    k = st["kbd"]
+    print(f"Keyboard: mode={k['mode']} brightness={k['brightness']}/{k['max_brightness']} timeout={k['timeout_sec']}s")
+    print(f"Fn-Lock: {st['fn_lock']}")
+    b = st["battery"]
+    th = f"{b['thresholds']['start']}-{b['thresholds']['end']}%" if b["thresholds"] else "n/a"
+    print(f"Battery: {b['capacity']}% ({b['status']}) thresholds={th} health={b['health_pct']}% cycles={b['cycles']} watts={b['watts']}")
+    if st["fans"]:
+        print(f"Fans: fan1={st['fans']['fan1']} RPM fan2={st['fans']['fan2']} RPM")
+    t = st["temps"]
+    if t["cpu_c"] is not None or t["ssd_c"] is not None:
+        print(f"Temps: CPU={t['cpu_c']}C SSD={t['ssd_c']}C")
+    if st["als_lux"] is not None:
+        print(f"ALS: {st['als_lux']} lux")
+    if st["camera"]["available"]:
+        print(f"Camera: {'on' if st['camera']['enabled'] else 'off'}")
+    if st["profile"]["current"]:
+        print(f"Profile: {st['profile']['current']} ({', '.join(st['profile']['choices'])})")
+    if st["audio"]:
+        print(f"Audio: active={st['audio']['active']} presets={', '.join(st['audio']['presets'])}")
+    if st["display"]:
+        d = st["display"]
+        print(f"Display: {d['output']} {d['current_hz']} Hz ({', '.join(d['modes'].keys())}) [{d['backend']}]")
+
+
+def cmd_kbd(arg):
+    max_b = rd_int(f"{LED_DIR}/max_brightness", 2) or 2
+    low_b = 4 if max_b >= 10 else 1
+    if arg == "auto":
+        wr(f"{LED_DIR}/auto_mode", 1)
+    elif arg == "off":
+        wr(f"{LED_DIR}/brightness", 0)
+    elif arg == "low":
+        wr(f"{LED_DIR}/brightness", low_b)
+    elif arg == "high":
+        wr(f"{LED_DIR}/brightness", max_b)
+    else:
+        print("Usage: magicbook-ctl kbd <off|low|high|auto>", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_timeout(arg):
+    sec = parse_timeout(arg)
+    if sec is None or sec < 0 or sec > 65535:
+        print("Usage: magicbook-ctl timeout <0..65535|15s|1m|5m>", file=sys.stderr)
+        sys.exit(1)
+    wr(f"{LED_DIR}/stop_timeout", sec)
+
+
+def cmd_fnlock(arg):
+    path = f"{WMI_DIR}/fn_lock_state"
+    if arg == "on":
+        val = 1
+    elif arg == "off":
+        val = 0
+    elif arg == "toggle":
+        val = 0 if rd_int(path, 0) == 1 else 1
+    else:
+        print("Usage: magicbook-ctl fnlock <on|off|toggle>", file=sys.stderr)
+        sys.exit(1)
+    wr(path, val)
+
+
+def cmd_battery(args):
+    path = f"{WMI_DIR}/charge_control_thresholds"
+    if len(args) == 1 and args[0] in BATTERY_PRESETS:
+        s, e = BATTERY_PRESETS[args[0]]
+    elif len(args) == 2 and args[0].isdigit() and args[1].isdigit():
+        s, e = int(args[0]), int(args[1])
+        if not (0 <= s < e <= 100):
+            print("Invalid range: expected 0 <= START < END <= 100", file=sys.stderr)
+            sys.exit(1)
+    else:
+        print("Usage: magicbook-ctl battery <home|office|travel|full|START END>", file=sys.stderr)
+        sys.exit(1)
+    wr(path, f"{s} {e}")
+
+
+def cmd_camera(arg):
+    path = find_camera_auth()
+    if not path:
+        print("Camera not found", file=sys.stderr)
+        sys.exit(1)
+    if arg == "on":
+        val = 1
+    elif arg == "off":
+        val = 0
+    elif arg == "toggle":
+        val = 0 if rd_int(path, 1) == 1 else 1
+    else:
+        print("Usage: magicbook-ctl camera <on|off|toggle>", file=sys.stderr)
+        sys.exit(1)
+    wr(path, val)
+
+
+def cmd_profile(arg):
+    if arg not in ("power-saver", "balanced", "performance"):
+        print("Usage: magicbook-ctl profile <power-saver|balanced|performance>", file=sys.stderr)
+        sys.exit(1)
+    if shutil.which("powerprofilesctl"):
+        r = subprocess.run(["powerprofilesctl", "set", arg], timeout=5)
+        if r.returncode == 0:
+            return
+    wr(PROFILE_PATH, arg)
+
+
+def cmd_audio(arg):
+    key = arg.lower()
+    if key not in EE_PRESETS:
+        print("Usage: magicbook-ctl audio <standard|cinema|music|night>", file=sys.stderr)
+        sys.exit(1)
+    ee = find_easyeffects()
+    if not ee:
+        print("EasyEffects MagicBook presets not found", file=sys.stderr)
+        sys.exit(1)
+    subprocess.run([*ee["cmd"], "-l", EE_PRESETS[key]], check=True, timeout=10)
+
+
+def cmd_rate(arg):
+    if arg == "cycle":
+        helper = "/usr/local/sbin/honor-dra-helper.py"
+        if not os.path.exists(helper):
+            helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "honor-dra-helper.py")
+        subprocess.run([sys.executable, helper, "--toggle-refresh-rate"], check=True, timeout=10)
+        return
+    if not arg.isdigit():
+        print("Usage: magicbook-ctl rate <60|120|165|cycle>", file=sys.stderr)
+        sys.exit(1)
+    disp = probe_display()
+    if not disp or arg not in disp["modes"]:
+        print(f"Refresh rate {arg} Hz is not available", file=sys.stderr)
+        sys.exit(1)
+    if disp["backend"] == "kscreen-doctor":
+        subprocess.run(["kscreen-doctor", f"output.{disp['output']}.mode.{disp['modes'][arg]}"], check=True, timeout=5)
+        return
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    state = bus.call_sync(
+        "org.gnome.Mutter.DisplayConfig",
+        "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig",
+        "GetCurrentState",
+        None, None, Gio.DBusCallFlags.NONE, -1, None,
+    )
+    serial, monitors, logical_monitors, _props = state.unpack()
+    current_modes = {}
+    for mon in monitors:
+        for m in mon[1]:
+            if m[6].get("is-current"):
+                current_modes[mon[0][0]] = m[0]
+                break
+    new_lm = []
+    for x, y, scale, transform, primary, mon_list, _lp in logical_monitors:
+        entries = []
+        for conn, _v, _p, _s in mon_list:
+            mid = disp["modes"][arg] if conn == disp["output"] else current_modes.get(conn)
+            if mid:
+                entries.append((conn, mid, {}))
+        new_lm.append((x, y, scale, transform, primary, entries))
+    params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, new_lm, {}))
+    bus.call_sync(
+        "org.gnome.Mutter.DisplayConfig",
+        "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig",
+        "ApplyMonitorsConfig",
+        params, None, Gio.DBusCallFlags.NONE, -1, None,
+    )
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(
+            "Usage: magicbook-ctl <command> [args]\n"
+            "  status [--json]\n"
+            "  kbd <off|low|high|auto>\n"
+            "  timeout <seconds|15s|1m|5m>\n"
+            "  fnlock <on|off|toggle>\n"
+            "  battery <home|office|travel|full|START END>\n"
+            "  camera <on|off|toggle>\n"
+            "  profile <power-saver|balanced|performance>\n"
+            "  audio <standard|cinema|music|night>\n"
+            "  rate <60|120|165|cycle>"
+        )
+        return 0
+    cmd = argv[1]
+    args = argv[2:]
+    if cmd == "status":
+        st = collect_status()
+        if "--json" in args:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print_status_human(st)
+    elif cmd == "kbd" and len(args) == 1:
+        cmd_kbd(args[0])
+    elif cmd == "timeout" and len(args) == 1:
+        cmd_timeout(args[0])
+    elif cmd == "fnlock" and len(args) == 1:
+        cmd_fnlock(args[0])
+    elif cmd == "battery":
+        cmd_battery(args)
+    elif cmd == "camera" and len(args) == 1:
+        cmd_camera(args[0])
+    elif cmd == "profile" and len(args) == 1:
+        cmd_profile(args[0])
+    elif cmd == "audio" and len(args) == 1:
+        cmd_audio(args[0])
+    elif cmd == "rate" and len(args) == 1:
+        cmd_rate(args[0])
+    else:
+        print(f"Unknown or incomplete command: {' '.join(argv[1:])}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

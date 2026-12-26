@@ -11,8 +11,10 @@ Out-of-tree DKMS-модуль `huawei-wmi-dra` (`0.6`) и системный hel
 - **`platform_profile`** (`balanced` / `performance` через `0x0E04`/`0x0F04` `\STUB`, интеграция с `power-profiles-daemon`).
 - **Обороты вентиляторов (`hwmon` `huawei_wmi`)**: `fan1_input`, `fan2_input` через `\GFNS` (`0x0802`).
 - **`Fn-Lock` (`fn_lock_state`)**: через WMI `0x0604`/`0x0704` с fallback на `\GFRS`/`\SFRS`.
-- **Горячие клавиши**: `Fn+R` (`0x2a7` → `KEY_REFRESH_RATE_TOGGLE`, переключение герцовки через Mutter `DisplayConfig`), `F8` (переключение USB-камеры `3277:009f`), тачпад (`0x283`/`0x2a3`).
-- **`udev`-правило `90-honor-dra-kbd.rules`**: права на запись в `platform::kbd_backlight`, `charge_control_thresholds` и `fn_lock_state` для группы `input` (`ACTION=="add|change|bind"`).
+- **Горячие клавиши**: `Fn+R` (`0x2a7` → `KEY_REFRESH_RATE_TOGGLE`, кросс-DE переключение герцовки: Mutter / KDE `kscreen-doctor` / `wlr-randr` / `hyprctl` / `xrandr`), `F8` (переключение USB-камеры `3277:009f`), тачпад (`0x283`/`0x2a3`).
+- **Кросс-DE CLI `magicbook-ctl`** (`/usr/local/bin/magicbook-ctl`): `status [--json]`, `kbd`, `timeout`, `fnlock`, `battery`, `camera`, `profile`, `audio`, `rate` — работает на GNOME, KDE, Sway, Hyprland, X11 и в TTY.
+- **Виджет KDE Plasma 6** (`kde-plasmoid/org.mfthesun.magicbook`): нативный плазмоид системного трея поверх `magicbook-ctl` (установка: `bash kde-plasmoid/install.sh`).
+- **`udev`-правило `90-honor-dra-kbd.rules`**: права на запись в `platform::kbd_backlight`, `charge_control_thresholds`, `fn_lock_state` и `authorized` веб-камеры `3277:009f` для группы `input`.
 
 ## Установка и удаление
 

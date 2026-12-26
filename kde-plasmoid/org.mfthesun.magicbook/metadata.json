@@ -1,0 +1,19 @@
+{
+    "KPlugin": {
+        "Id": "org.mfthesun.magicbook",
+        "Name": "HONOR MagicBook",
+        "Name[ru]": "HONOR MagicBook",
+        "Description": "Hardware controls for HONOR MagicBook and Huawei MateBook (backlight, Fn-Lock, refresh rate, power profile, battery protection, audio, camera, telemetry)",
+        "Description[ru]": "Управление HONOR MagicBook / Huawei MateBook (подсветка, Fn-Lock, частота экрана, профиль питания, защита батареи, звук, камера, телеметрия)",
+        "Icon": "computer",
+        "Authors": [{ "Name": "Denis Yakovlev" }],
+        "License": "GPL-2.0-only",
+        "Version": "0.1",
+        "Category": "System Information",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware",
+    "KPackageStructure": "Plasma/Applet"
+}

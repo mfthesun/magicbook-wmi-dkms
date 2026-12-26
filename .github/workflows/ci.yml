@@ -13,13 +13,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install validation tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck jq udev
       - name: Check Python helper syntax
-        run: python3 -m py_compile helper/honor-dra-helper.py
+        run: python3 -m py_compile helper/honor-dra-helper.py helper/magicbook-ctl
+      - name: Validate KDE Plasma 6 metadata
+        run: jq empty kde-plasmoid/org.mfthesun.magicbook/metadata.json
       - name: Check shell scripts
         run: |
-          bash -n install.sh
-          shellcheck -S error install.sh
+          bash -n install.sh kde-plasmoid/install.sh
+          shellcheck -S error install.sh kde-plasmoid/install.sh
+      - name: Validate udev rules
+        run: udevadm verify helper/90-honor-dra-kbd.rules
+      - name: Run helper and plasmoid unit tests
+        run: python3 -m unittest discover -s tests -v
       - name: Repository hygiene check
         run: |
           if git ls-files | grep -q '\.ko$'; then
