@@ -170,6 +170,21 @@ def find_temps():
     return {"cpu_c": cpu_c, "ssd_c": ssd_c}
 
 
+def find_battery_hwmon():
+    temp_c = None
+    cell_voltages_mv = None
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if rd(f"{d}/name") != "huawei_wmi":
+            continue
+        raw = rd_int(f"{d}/temp1_input")
+        if temp_c is None and raw is not None:
+            temp_c = round(raw / 1000)
+        values = [rd_int(f"{d}/in{i}_input") for i in range(4)]
+        if cell_voltages_mv is None and all(v is not None for v in values):
+            cell_voltages_mv = values
+    return {"temp_c": temp_c, "cell_voltages_mv": cell_voltages_mv}
+
+
 def find_als_lux():
     for p in sorted(glob.glob("/sys/bus/iio/devices/iio:device*/name")):
         if "als" in (rd(p, "") or "").lower():
@@ -350,6 +365,7 @@ def collect_status():
     cam_path = find_camera_auth()
     ee = find_easyeffects()
     fn_lock_val = rd_int(f"{WMI_DIR}/fn_lock_state")
+    battery_hwmon = find_battery_hwmon()
 
     return {
         "kbd": {
@@ -368,6 +384,7 @@ def collect_status():
             "health_pct": health_pct,
             "cycles": rd_int(f"{bat_dir}/cycle_count"),
             "watts": watts,
+            **battery_hwmon,
         },
         "fans": find_hwmon_fans(),
         "temps": find_temps(),
@@ -392,7 +409,12 @@ def print_status_human(st):
     print(f"Fn-Lock: {st['fn_lock']}")
     b = st["battery"]
     th = f"{b['thresholds']['start']}-{b['thresholds']['end']}%" if b["thresholds"] else "n/a"
-    print(f"Battery: {b['capacity']}% ({b['status']}) thresholds={th} health={b['health_pct']}% cycles={b['cycles']} watts={b['watts']}")
+    battery_line = f"Battery: {b['capacity']}% ({b['status']}) thresholds={th} health={b['health_pct']}% cycles={b['cycles']} watts={b['watts']}"
+    if b["temp_c"] is not None:
+        battery_line += f" temp={b['temp_c']}C"
+    if b["cell_voltages_mv"] is not None:
+        battery_line += f" cells={'/'.join(str(v) for v in b['cell_voltages_mv'])}mV"
+    print(battery_line)
     if st["fans"]:
         print(f"Fans: fan1={st['fans']['fan1']} RPM fan2={st['fans']['fan2']} RPM")
     t = st["temps"]

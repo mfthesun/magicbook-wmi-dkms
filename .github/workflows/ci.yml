@@ -26,6 +26,10 @@ jobs:
         run: udevadm verify helper/90-honor-dra-kbd.rules
       - name: Run helper and plasmoid unit tests
         run: python3 -m unittest discover -s tests -v
+      - name: Test hwmon payload decoding
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tests/hwmon_decode_test.c -o "$RUNNER_TEMP/hwmon_decode_test"
+          "$RUNNER_TEMP/hwmon_decode_test"
       - name: Repository hygiene check
         run: |
           if git ls-files | grep -q '\.ko$'; then

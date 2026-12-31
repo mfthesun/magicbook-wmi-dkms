@@ -24,6 +24,8 @@
 #include <linux/wmi.h>
 #include <acpi/battery.h>
 
+#include "hwmon_decode.h"
+
 /*
  * Huawei WMI GUIDs
  */
@@ -42,6 +44,8 @@ enum {
 	FN_LOCK_GET			= 0x00000604, /* \GFRS */
 	FN_LOCK_SET			= 0x00000704, /* \SFRS */
 	FAN_SPEED_GET			= 0x00000802, /* \GFNS */
+	BATTERY_INFO_GET		= 0x00000c02, /* \GBAI */
+	BATTERY_TEMP_GET		= 0x000e0202, /* \GTMP, BTEM */
 	MICMUTE_LED_SET			= 0x00000b04, /* \SMLS */
 	PERF_MODE_GET			= 0x00000e04, /* \GTUB */
 	PERF_MODE_SET			= 0x00000f04, /* \STUB */
@@ -74,6 +78,8 @@ struct huawei_wmi {
 	bool battery_available;
 	bool fn_lock_available;
 	unsigned int fan_mask;
+	bool battery_temp_available;
+	unsigned int cell_voltage_mask;
 
 	struct huawei_wmi_debug debug;
 	struct led_classdev cdev;
@@ -1325,7 +1331,7 @@ static const struct wmi_device_id huawei_wmi_events_id_table[] = {
 	{  }
 };
 
-/* hwmon fan sensors (\GFNS / 0x0802) */
+/* hwmon sensors: fans (\GFNS), battery temperature (\GTMP), cells (\GBAI) */
 
 static int huawei_wmi_fan_read_rpm(int channel, long *val)
 {
@@ -1353,6 +1359,38 @@ static int huawei_wmi_fan_read_rpm(int channel, long *val)
 	return 0;
 }
 
+static int huawei_wmi_battery_temp_read(long *val)
+{
+	u8 ret[0x100] = { 0 };
+	int err;
+
+	err = huawei_wmi_cmd(BATTERY_TEMP_GET, ret, sizeof(ret));
+	if (err)
+		return err == -ENODEV ? -ENODATA : err;
+
+	*val = huawei_wmi_decode_battery_temp(ret[1], ret[2]);
+
+	return 0;
+}
+
+static int huawei_wmi_cell_voltage_read(int channel, long *val)
+{
+	u8 ret[0x100] = { 0 };
+	u64 cmd;
+	int err;
+
+	if (channel < 0 || channel >= 4)
+		return -EINVAL;
+
+	cmd = BATTERY_INFO_GET | ((u64)(0x07 + channel) << 16);
+	err = huawei_wmi_cmd(cmd, ret, sizeof(ret));
+	if (err)
+		return err == -ENODEV ? -ENODATA : err;
+
+	*val = ret[1] | (ret[2] << 8);
+	return 0;
+}
+
 static umode_t huawei_wmi_hwmon_is_visible(const void *drvdata,
 					   enum hwmon_sensor_types type,
 					   u32 attr, int channel)
@@ -1361,6 +1399,15 @@ static umode_t huawei_wmi_hwmon_is_visible(const void *drvdata,
 
 	if (type == hwmon_fan && attr == hwmon_fan_input &&
 	    channel < 2 && (huawei->fan_mask & BIT(channel)))
+		return 0444;
+
+	if (type == hwmon_temp && channel == 0 && huawei->battery_temp_available &&
+	    (attr == hwmon_temp_input || attr == hwmon_temp_label))
+		return 0444;
+
+	if (type == hwmon_in && channel >= 0 && channel < 4 &&
+	    (huawei->cell_voltage_mask & BIT(channel)) &&
+	    (attr == hwmon_in_input || attr == hwmon_in_label))
 		return 0444;
 
 	return 0;
@@ -1373,16 +1420,50 @@ static int huawei_wmi_hwmon_read(struct device *dev,
 	if (type == hwmon_fan && attr == hwmon_fan_input)
 		return huawei_wmi_fan_read_rpm(channel, val);
 
+	if (type == hwmon_temp && attr == hwmon_temp_input && channel == 0)
+		return huawei_wmi_battery_temp_read(val);
+
+	if (type == hwmon_in && attr == hwmon_in_input)
+		return huawei_wmi_cell_voltage_read(channel, val);
+
+	return -EOPNOTSUPP;
+}
+
+static int huawei_wmi_hwmon_read_string(struct device *dev,
+					enum hwmon_sensor_types type,
+					u32 attr, int channel, const char **str)
+{
+	static const char * const cell_labels[] = {
+		"cell1", "cell2", "cell3", "cell4",
+	};
+
+	if (type == hwmon_temp && attr == hwmon_temp_label && channel == 0) {
+		*str = "battery";
+		return 0;
+	}
+
+	if (type == hwmon_in && attr == hwmon_in_label && channel >= 0 && channel < 4) {
+		*str = cell_labels[channel];
+		return 0;
+	}
+
 	return -EOPNOTSUPP;
 }
 
 static const struct hwmon_ops huawei_wmi_hwmon_ops = {
 	.is_visible = huawei_wmi_hwmon_is_visible,
 	.read = huawei_wmi_hwmon_read,
+	.read_string = huawei_wmi_hwmon_read_string,
 };
 
 static const struct hwmon_channel_info * const huawei_wmi_hwmon_info[] = {
 	HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT, HWMON_F_INPUT),
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	HWMON_CHANNEL_INFO(in,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL),
 	NULL
 };
 
@@ -1399,20 +1480,33 @@ static void huawei_wmi_hwmon_setup(struct device *dev)
 	int err;
 
 	huawei_wmi->fan_mask = 0;
-
-	if (!acpi_has_method(NULL, "\\GFNS"))
-		return;
+	huawei_wmi->battery_temp_available = false;
+	huawei_wmi->cell_voltage_mask = 0;
 
 	if (!dmi_check_system(huawei_wmi_hwmon_dmi_table))
 		return;
 
-	for (channel = 0; channel < 2; channel++) {
-		err = huawei_wmi_fan_read_rpm(channel, &val);
-		if (!err || err == -EAGAIN)
-			huawei_wmi->fan_mask |= BIT(channel);
+	if (acpi_has_method(NULL, "\\GFNS")) {
+		for (channel = 0; channel < 2; channel++) {
+			err = huawei_wmi_fan_read_rpm(channel, &val);
+			if (!err || err == -EAGAIN)
+				huawei_wmi->fan_mask |= BIT(channel);
+		}
 	}
 
-	if (!huawei_wmi->fan_mask)
+	if (acpi_has_method(NULL, "\\GTMP") &&
+	    !huawei_wmi_battery_temp_read(&val))
+		huawei_wmi->battery_temp_available = true;
+
+	if (acpi_has_method(NULL, "\\GBAI")) {
+		for (channel = 0; channel < 4; channel++) {
+			if (!huawei_wmi_cell_voltage_read(channel, &val))
+				huawei_wmi->cell_voltage_mask |= BIT(channel);
+		}
+	}
+
+	if (!huawei_wmi->fan_mask && !huawei_wmi->battery_temp_available &&
+	    !huawei_wmi->cell_voltage_mask)
 		return;
 
 	hwmon = devm_hwmon_device_register_with_info(dev, "huawei_wmi",
