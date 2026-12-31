@@ -282,6 +282,63 @@ class TestMagicBookCtl(unittest.TestCase):
         self._write(f"{self.wmi}/charge_control_thresholds", "30 60\n")
         self.assertEqual(CTL.read_battery_thresholds(bat_dir), {"start": 30, "end": 60})
 
+    def test_battery_hwmon_telemetry(self):
+        hwmon = os.path.join(self.root, "hwmon0")
+        bat_dir = os.path.join(self.root, "BAT0")
+        os.makedirs(hwmon)
+        os.makedirs(bat_dir)
+        self._write(os.path.join(hwmon, "name"), "huawei_wmi\n")
+        self._write(os.path.join(hwmon, "temp1_input"), "28000\n")
+        for i, value in enumerate((4246, 4245, 4246, 4245)):
+            self._write(os.path.join(hwmon, f"in{i}_input"), f"{value}\n")
+
+        with mock.patch.object(CTL.glob, "glob", side_effect=lambda p: [hwmon] if p == "/sys/class/hwmon/hwmon*" else []), \
+             mock.patch.object(CTL, "find_battery_dir", return_value=bat_dir), \
+             mock.patch.object(CTL, "probe_display", return_value=None), \
+             mock.patch.object(CTL, "find_camera_auth", return_value=None), \
+             mock.patch.object(CTL, "find_easyeffects", return_value=None):
+            st = CTL.collect_status()
+
+        self.assertEqual(st["battery"]["temp_c"], 28)
+        self.assertEqual(st["battery"]["cell_voltages_mv"], [4246, 4245, 4246, 4245])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            CTL.print_status_human(st)
+        self.assertIn("temp=28C cells=4246/4245/4246/4245mV", buf.getvalue())
+
+        os.unlink(os.path.join(hwmon, "in2_input"))
+        with mock.patch.object(CTL.glob, "glob", side_effect=lambda p: [hwmon] if p == "/sys/class/hwmon/hwmon*" else []), \
+             mock.patch.object(CTL, "find_battery_dir", return_value=bat_dir), \
+             mock.patch.object(CTL, "probe_display", return_value=None), \
+             mock.patch.object(CTL, "find_camera_auth", return_value=None), \
+             mock.patch.object(CTL, "find_easyeffects", return_value=None):
+            partial = CTL.collect_status()
+        self.assertEqual(partial["battery"]["temp_c"], 28)
+        self.assertIsNone(partial["battery"]["cell_voltages_mv"])
+
+    def test_battery_hwmon_old_driver_fallback(self):
+        hwmon = os.path.join(self.root, "hwmon0")
+        bat_dir = os.path.join(self.root, "BAT0")
+        os.makedirs(hwmon)
+        os.makedirs(bat_dir)
+        self._write(os.path.join(hwmon, "name"), "acpitz\n")
+
+        with mock.patch.object(CTL.glob, "glob", side_effect=lambda p: [hwmon] if p == "/sys/class/hwmon/hwmon*" else []), \
+             mock.patch.object(CTL, "find_battery_dir", return_value=bat_dir), \
+             mock.patch.object(CTL, "probe_display", return_value=None), \
+             mock.patch.object(CTL, "find_camera_auth", return_value=None), \
+             mock.patch.object(CTL, "find_easyeffects", return_value=None):
+            st = CTL.collect_status()
+
+        self.assertIsNone(st["battery"]["temp_c"])
+        self.assertIsNone(st["battery"]["cell_voltages_mv"])
+        encoded = json.dumps(st)
+        self.assertIn('"temp_c": null', encoded)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            CTL.print_status_human(st)
+        self.assertNotIn("cells=", buf.getvalue())
+
     def test_commands_on_mock_sysfs(self):
         CTL.cmd_kbd("high")
         self.assertEqual(self._read(os.path.join(self.led, "brightness")), "2")
