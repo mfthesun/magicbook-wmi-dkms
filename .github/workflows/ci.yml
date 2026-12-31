@@ -19,7 +19,9 @@ jobs:
       - name: Validate KDE Plasma 6 metadata
         run: jq empty kde-plasmoid/org.mfthesun.magicbook/metadata.json
       - name: Lint KDE plasmoid QML
-        run: qmllint kde-plasmoid/org.mfthesun.magicbook/contents/ui/main.qml
+        run: |
+          QMLLINT="$(dpkg -L qt6-declarative-dev-tools | awk '/\/qmllint$/ {print; exit}')"
+          "$QMLLINT" kde-plasmoid/org.mfthesun.magicbook/contents/ui/main.qml
       - name: Test KDE plasmoid packaging
         run: |
           bash kde-plasmoid/install.sh --package
