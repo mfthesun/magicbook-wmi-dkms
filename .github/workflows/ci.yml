@@ -13,11 +13,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install validation tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck jq udev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck jq udev qt6-declarative-dev-tools
       - name: Check Python helper syntax
         run: python3 -m py_compile helper/honor-dra-helper.py helper/magicbook-ctl
       - name: Validate KDE Plasma 6 metadata
         run: jq empty kde-plasmoid/org.mfthesun.magicbook/metadata.json
+      - name: Lint KDE plasmoid QML
+        run: qmllint kde-plasmoid/org.mfthesun.magicbook/contents/ui/main.qml
+      - name: Test KDE plasmoid packaging
+        run: |
+          bash kde-plasmoid/install.sh --package
+          python3 -m zipfile -t kde-plasmoid/magicbook-plasma.plasmoid
       - name: Check shell scripts
         run: |
           bash -n install.sh kde-plasmoid/install.sh
@@ -32,7 +38,7 @@ jobs:
           "$RUNNER_TEMP/hwmon_decode_test"
       - name: Repository hygiene check
         run: |
-          if git ls-files | grep -q '\.ko$'; then
+          if git ls-files | grep -Eq '\.(ko|o|cmd|mod|mod\.c|symvers|order)$'; then
             echo "ERROR: kernel build artifact tracked in git index"
             exit 1
           fi
