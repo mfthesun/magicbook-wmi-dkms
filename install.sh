@@ -6,12 +6,19 @@ usage() {
   echo "Usage: sudo bash install.sh [--install|--remove|--uninstall]"
 }
 
+remove_dkms() {
+  while IFS= read -r module; do
+    [ -n "$module" ] && dkms remove "$module" --all >/dev/null 2>&1 || true
+  done < <(dkms status huawei-wmi-dra 2>/dev/null | awk '{sub(/[:,]$/, "", $1); print $1}')
+}
+
 case "${1:-}" in
   --remove|--uninstall)
-    for v in 0.1 0.2 0.3 0.4 0.5 0.6; do dkms remove huawei-wmi-dra/$v --all >/dev/null 2>&1 || true; done
+    remove_dkms
     systemctl disable --now honor-dra-helper 2>/dev/null || true
     rm -f /usr/local/sbin/honor-dra-helper.py /usr/local/bin/magicbook-ctl /etc/systemd/system/honor-dra-helper.service /etc/udev/rules.d/90-honor-dra-kbd.rules
     udevadm control --reload-rules 2>/dev/null || true
+    udevadm trigger --subsystem-match=leds --subsystem-match=platform --subsystem-match=usb 2>/dev/null || true
     systemctl daemon-reload
     modprobe -r huawei_wmi; modprobe huawei_wmi; systemctl restart upower
     systemctl restart power-profiles-daemon 2>/dev/null || true
@@ -22,7 +29,7 @@ case "${1:-}" in
     echo "Удалено, работает штатный huawei-wmi."; exit 0
     ;;
   ""|--install)
-    for v in 0.1 0.2 0.3 0.4 0.5 0.6; do dkms remove huawei-wmi-dra/$v --all >/dev/null 2>&1 || true; done
+    remove_dkms
     rm -rf /usr/src/huawei-wmi-dra-0.6 && cp -r huawei-wmi-dra-0.6 /usr/src/
     dkms install huawei-wmi-dra/0.6
     modprobe -r huawei_wmi; modprobe huawei_wmi
