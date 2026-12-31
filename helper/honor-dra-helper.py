@@ -87,6 +87,16 @@ def apply_stop_timeout():
         log("stop_timeout write failed:", e)
 
 
+def select_ladder_step(ladder, lux, ladders=LADDERS):
+    """Return next hysteresis ladder index for ambient lux given current ladder."""
+    lo, hi, _ = ladders[ladder]
+    if lux < lo or lux > hi:
+        for idx, (l_lo, l_hi, _) in enumerate(ladders):
+            if l_lo <= lux <= l_hi:
+                return idx
+    return ladder
+
+
 def backlight_loop():
     apply_stop_timeout()
     if not os.path.exists(LED + "/auto_level"):
@@ -114,12 +124,7 @@ def backlight_loop():
         except (TypeError, ValueError):
             time.sleep(CONF["INTERVAL"])
             continue
-        lo, hi, _ = LADDERS[ladder]
-        if lux < lo or lux > hi:
-            for idx, (l_lo, l_hi, _) in enumerate(LADDERS):
-                if l_lo <= lux <= l_hi:
-                    ladder = idx
-                    break
+        ladder = select_ladder_step(ladder, lux)
         new = LADDERS[ladder][2]
         if DEBUG:
             log(f"lux {lux:8.2f} ladder {ladder} level {cur} -> {new}")
@@ -169,10 +174,62 @@ def _iter_user_sessions():
             yield user, bus
 
 
+SESSION_ENV_KEYS = ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE")
+
+
+def _parse_environ(text):
+    env = {}
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k in SESSION_ENV_KEYS and v and k not in env:
+            env[k] = v
+    return env
+
+
+def _get_session_env(user, bus):
+    xdg = os.path.dirname(bus)
+    uid_part = os.path.basename(xdg)
+    env = {}
+    try:
+        r = subprocess.run(
+            ["runuser", "-u", user, "--", "env",
+             f"XDG_RUNTIME_DIR={xdg}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+             "LC_ALL=C", "systemctl", "--user", "show-environment"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode == 0:
+            env.update(_parse_environ(r.stdout))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if len(env) < len(SESSION_ENV_KEYS):
+        for p in sorted(glob.glob("/proc/[0-9]*/environ")):
+            try:
+                if str(os.stat(p).st_uid) != uid_part:
+                    continue
+                with open(p, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            entries = [e.decode("utf-8", "ignore") for e in raw.split(b"\0")]
+            for k, v in _parse_environ("\n".join(entries)).items():
+                env.setdefault(k, v)
+            if len(env) == len(SESSION_ENV_KEYS):
+                break
+    return env
+
+
 def _run_in_session(user, bus, argv):
+    env = {
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
+        "XDG_RUNTIME_DIR": os.path.dirname(bus),
+    }
+    env.update(_get_session_env(user, bus))
     return subprocess.run(
         ["runuser", "-u", user, "--", "env",
-         f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", *argv],
+         *(f"{k}={v}" for k, v in env.items()), *argv],
         capture_output=True, text=True, timeout=5,
     )
 

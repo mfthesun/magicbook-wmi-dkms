@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/platform_profile.h>
 #include <linux/power_supply.h>
+#include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/wmi.h>
 #include <acpi/battery.h>
@@ -42,7 +43,7 @@ enum {
 	FN_LOCK_SET			= 0x00000704, /* \SFRS */
 	FAN_SPEED_GET			= 0x00000802, /* \GFNS */
 	MICMUTE_LED_SET			= 0x00000b04, /* \SMLS */
-	PERF_MODE_GET			= 0x00000e04, /* \STUB */
+	PERF_MODE_GET			= 0x00000e04, /* \GTUB */
 	PERF_MODE_SET			= 0x00000f04, /* \STUB */
 	KBDLIGHT_TIMEOUT_SET		= 0x00001106, /* \SKBT */
 	KBDLIGHT_TIMEOUT_GET		= 0x00001206, /* \GKBT */
@@ -119,6 +120,7 @@ static const struct key_entry huawei_wmi_keymap[] = {
 	{ KE_IGNORE, 0x2b2, { KEY_KBDILLUMTOGGLE } },
 	{ KE_IGNORE, 0x2b3, { KEY_KBDILLUMTOGGLE } },
 	{ KE_IGNORE, 0x2b4, { KEY_KBDILLUMTOGGLE } },
+	{ KE_IGNORE, 0x2b5, { KEY_KBDILLUMTOGGLE } },
 	// Ignore Ambient Light Sensoring
 	{ KE_KEY,    0x2c1, { KEY_RESERVED } },
 	{ KE_END,	 0 }
@@ -370,13 +372,17 @@ static void huawei_wmi_leds_setup(struct device *dev)
  *
  * KBMF modes: 2 = off, 3 = low, 4 = high, 0x10 = "auto". In "auto" the EC
  * does not read any light sensor: it drives the backlight with the level in
- * KBLF (0-255, set via \SKBL), which the OS is expected to update. We use
- * that for a smooth brightness scale. The "auto" (ALS-driven) behaviour of
- * the Windows software is provided by userspace: when auto_mode is 1 a
- * helper reads the ambient light sensor and writes auto_level.
+ * KBLF (0-255, set via \SKBL), which the OS is expected to update. KBLF is a
+ * smooth 0-255 scale inside the EC, but the LED ABI exposes only discrete
+ * brightness: 0/1/2 in manual modes and 0/1 (off/non-zero KBLF) in mode 0x10.
+ * The "auto" (ALS-driven) behaviour of the Windows software is provided by
+ * userspace: when auto_mode is 1 a helper reads the ambient light sensor and
+ * writes auto_level. Writing auto_mode = 0 switches an active EC mode 0x10
+ * back to a manual mode preserving the current KBLF level (off if zero, low
+ * otherwise).
  *
  * Fn+Space cycles off -> auto -> low -> high in the EC; we learn about it
- * through WMI events 0x2b1-0x2b4.
+ * through WMI events 0x2b1-0x2b4, and 0x2b5 for other KBMF transitions.
  */
 
 #define HWMI_KBD_MODE_OFF	0x02
@@ -386,6 +392,7 @@ static void huawei_wmi_leds_setup(struct device *dev)
 
 static int huawei_wmi_kbd_level_to_brightness(u8 level)
 {
+	/* LED ABI exposes only 0/1 in KBMF mode 0x10 even though KBLF is 0-255 */
 	return level ? 1 : 0;
 }
 
@@ -504,8 +511,21 @@ static ssize_t auto_mode_store(struct device *dev,
 		err = huawei_wmi_kbd_mode_set(HWMI_KBD_MODE_AUTO);
 		if (err)
 			return err;
+	} else {
+		u8 cur_mode, manual;
+
+		/* Turning auto off keeps the current level as a manual setting */
+		err = huawei_wmi_kbd_mode_get(&cur_mode);
+		if (err)
+			return err;
+
+		if (cur_mode == HWMI_KBD_MODE_AUTO) {
+			manual = huawei_wmi->kbd_level ? HWMI_KBD_MODE_LOW : HWMI_KBD_MODE_OFF;
+			err = huawei_wmi_kbd_mode_set(manual);
+			if (err)
+				return err;
+		}
 	}
-	/* Turning auto off keeps the current level as a manual setting */
 	huawei_wmi->kbd_als_auto = on;
 	return count;
 }
@@ -610,10 +630,6 @@ static ssize_t stop_timeout_store(struct device *dev,
 			multiplier = 3600;
 			len--;
 			break;
-		case 'd':
-			multiplier = 86400;
-			len--;
-			break;
 		}
 	}
 
@@ -699,18 +715,27 @@ static void huawei_wmi_kbd_led_notify(int code)
 	if (!huawei_wmi || !huawei_wmi->kbd_available)
 		return;
 
-	mode = modes[code - 0x2b1];
+	if (code == 0x2b5) {
+		/* _Q62 default branch: read actual KBMF instead of guessing a mode */
+		if (huawei_wmi_kbd_mode_get(&mode))
+			return;
+	} else if (code >= 0x2b1 && code <= 0x2b4) {
+		mode = modes[code - 0x2b1];
+	} else {
+		return;
+	}
+
 	if (mode == HWMI_KBD_MODE_AUTO && kbd_skip_auto) {
 		if (!huawei_wmi_kbd_mode_set(HWMI_KBD_MODE_LOW))
 			mode = HWMI_KBD_MODE_LOW;
 	}
 
-	/* Fn+Space into "auto" means the user wants the ALS-driven mode */
-	huawei_wmi->kbd_als_auto = (mode == HWMI_KBD_MODE_AUTO);
 	b = huawei_wmi_kbd_mode_to_brightness(mode);
 	if (b < 0)
 		return;
 
+	/* Fn+Space into "auto" means the user wants the ALS-driven mode */
+	huawei_wmi->kbd_als_auto = (mode == HWMI_KBD_MODE_AUTO);
 	mutex_lock(&huawei_wmi->kbd_cdev.led_access);
 	huawei_wmi->kbd_cdev.brightness = b;
 	led_classdev_notify_brightness_hw_changed(&huawei_wmi->kbd_cdev, b);
@@ -721,7 +746,7 @@ static void huawei_wmi_kbd_led_notify(int code)
 
 static int huawei_wmi_battery_get(int *start, int *end)
 {
-	u8 ret[0x100];
+	u8 ret[0x100] = { 0 };
 	int err, i;
 
 	err = huawei_wmi_cmd(BATTERY_THRESH_GET, ret, sizeof(ret));
@@ -819,7 +844,7 @@ static ssize_t charge_control_start_threshold_store(struct device *dev,
 	if (err)
 		return err;
 
-	if (sscanf(buf, "%d", &start) != 1)
+	if (kstrtoint(buf, 10, &start))
 		return -EINVAL;
 
 	err = huawei_wmi_battery_set(start, end);
@@ -839,7 +864,7 @@ static ssize_t charge_control_end_threshold_store(struct device *dev,
 	if (err)
 		return err;
 
-	if (sscanf(buf, "%d", &end) != 1)
+	if (kstrtoint(buf, 10, &end))
 		return -EINVAL;
 
 	err = huawei_wmi_battery_set(start, end);
@@ -853,10 +878,20 @@ static ssize_t charge_control_thresholds_store(struct device *dev,
 		struct device_attribute *attr,
 		const char *buf, size_t size)
 {
-	int err, start, end;
+	char *cur = (char *)buf, *tok;
+	int err, vals[2], nvals = 0, start, end;
 
-	if (sscanf(buf, "%d %d", &start, &end) != 2)
+	while ((tok = strsep(&cur, " \t\n")) != NULL) {
+		if (!*tok)
+			continue;
+		if (nvals >= 2 || kstrtoint(tok, 10, &vals[nvals]))
+			return -EINVAL;
+		nvals++;
+	}
+	if (nvals != ARRAY_SIZE(vals))
 		return -EINVAL;
+	start = vals[0];
+	end = vals[1];
 
 	err = huawei_wmi_battery_set(start, end);
 	if (err)
@@ -930,9 +965,10 @@ static void huawei_wmi_battery_exit(struct device *dev)
 #define FN_LOCK_ACPI_STAT_OK	0
 
 /*
- * Newer Huawei models (e.g. HUAWEI FLMH-XX / MateBook 14 2024) use direct
- * ACPI methods \GFRS / \SFRS (Get/Set Fn key Reversal Status) to control
- * Fn-lock via EC registers 0x6B (read) and 0x6C (write).
+ * Direct ACPI methods \GFRS / \SFRS (Get/Set Fn key Reversal Status).
+ * On HONOR DRA-XX: \GFRS returns the FNST bit (bit 1 of ERAM byte 0x08),
+ * and \SFRS issues EC command 0x46 via ECCD(0x46, 0xA0) for fn-lock off
+ * or ECCD(0x46, 0xA1) for fn-lock on.
  *
  * GFRS response buffer layout:
  *   byte[0] = STAT (FN_LOCK_ACPI_STAT_OK = success)
@@ -941,8 +977,8 @@ static void huawei_wmi_battery_exit(struct device *dev)
  * SFRS argument layout (CreateByteField(Arg0, 0x02, FRSR)):
  *   Value is read from byte[2] of the integer argument, so it must be
  *   passed as (value << 16):
- *   (FN_LOCK_ACPI_OFF << 16) = fn-lock off (writes 0x55 to EC 0x6C)
- *   (FN_LOCK_ACPI_ON  << 16) = fn-lock on  (writes 0x5A to EC 0x6C)
+ *   (FN_LOCK_ACPI_OFF << 16) = fn-lock off (FRSR=1 -> ECCD(0x46, 0xA0))
+ *   (FN_LOCK_ACPI_ON  << 16) = fn-lock on  (FRSR=2 -> ECCD(0x46, 0xA1))
  */
 
 static int huawei_acpi_fn_lock_get(int *on)
@@ -992,8 +1028,7 @@ static int huawei_acpi_fn_lock_set(int on)
 
 	/*
 	 * SFRS reads byte[2] of its argument via CreateByteField(Arg0, 0x02).
-	 * on=0 → FRSR=FN_LOCK_ACPI_OFF → EC gets 0x55 (fn-lock off)
-	 * on=1 → FRSR=FN_LOCK_ACPI_ON  → EC gets 0x5A (fn-lock on)
+	 * on=0 -> FRSR=1 -> ECCD(0x46, 0xA0); on=1 -> FRSR=2 -> ECCD(0x46, 0xA1)
 	 */
 	acpi_arg.type = ACPI_TYPE_INTEGER;
 	acpi_arg.integer.value = (on ? FN_LOCK_ACPI_ON : FN_LOCK_ACPI_OFF) << 16;
@@ -1218,7 +1253,7 @@ static void huawei_wmi_process_key(struct input_dev *idev, int code)
 		kfree(response.pointer);
 	}
 
-	if (code >= 0x2b1 && code <= 0x2b4)
+	if (code >= 0x2b1 && code <= 0x2b5)
 		huawei_wmi_kbd_led_notify(code);
 	if ((code == 0x2a0 || code == 0x2a1) && huawei_wmi->pp_dev)
 		platform_profile_notify(huawei_wmi->pp_dev);
@@ -1389,7 +1424,7 @@ static void huawei_wmi_hwmon_setup(struct device *dev)
 			 PTR_ERR(hwmon));
 }
 
-/* Platform profile (\STUB / 0x0E04 get, 0x0F04 set) */
+/* Platform profile (\GTUB / 0x0E04 get, \STUB / 0x0F04 set) */
 
 static int huawei_wmi_pp_probe(void *drvdata, unsigned long *choices)
 {
@@ -1559,7 +1594,7 @@ static __init int huawei_wmi_init(void)
 	struct platform_device *pdev;
 	int err;
 
-	huawei_wmi = kzalloc_obj(struct huawei_wmi);
+	huawei_wmi = kzalloc(sizeof(*huawei_wmi), GFP_KERNEL);
 	if (!huawei_wmi)
 		return -ENOMEM;
 

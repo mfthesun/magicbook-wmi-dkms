@@ -24,6 +24,8 @@ BATTERY_PRESETS = {
     "full": (0, 100),
 }
 
+PROFILE_NAMES = ("power-saver", "balanced", "performance")
+
 EE_PRESETS = {
     "standard": "Honor MagicBook Pro 16 Reconstructed - Standard",
     "cinema": "Honor MagicBook Pro 16 Reconstructed - Cinema",
@@ -80,10 +82,10 @@ def wr(path, value):
 
 
 def parse_timeout(text):
-    m = re.match(r"^(\d+)([smhd]?)$", str(text).strip())
+    m = re.match(r"^(\d+)([smh]?)$", str(text).strip())
     if not m:
         return None
-    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2) or "s"]
+    mult = {"s": 1, "m": 60, "h": 3600}[m.group(2) or "s"]
     return int(m.group(1)) * mult
 
 
@@ -92,6 +94,40 @@ def find_battery_dir():
         if os.path.isdir(d):
             return d
     return "/sys/class/power_supply/BAT0"
+
+
+def read_battery_thresholds(bat_dir=None):
+    thresh_raw = rd(f"{WMI_DIR}/charge_control_thresholds")
+    if thresh_raw:
+        parts = thresh_raw.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return {"start": int(parts[0]), "end": int(parts[1])}
+    bat_dir = bat_dir or find_battery_dir()
+    start = rd_int(f"{bat_dir}/charge_control_start_threshold")
+    end = rd_int(f"{bat_dir}/charge_control_end_threshold")
+    if start is not None and end is not None:
+        return {"start": start, "end": end}
+    return None
+
+
+def write_battery_thresholds(start, end, bat_dir=None):
+    path = f"{WMI_DIR}/charge_control_thresholds"
+    if os.path.exists(path):
+        wr(path, f"{start} {end}")
+        return
+    bat_dir = bat_dir or find_battery_dir()
+    s_path = f"{bat_dir}/charge_control_start_threshold"
+    e_path = f"{bat_dir}/charge_control_end_threshold"
+    if not os.path.exists(s_path) or not os.path.exists(e_path):
+        print("Battery charge thresholds are not supported by this driver", file=sys.stderr)
+        sys.exit(1)
+    cur_end = rd_int(e_path)
+    if cur_end is not None and start >= cur_end:
+        wr(e_path, end)
+        wr(s_path, start)
+    else:
+        wr(s_path, start)
+        wr(e_path, end)
 
 
 def find_hwmon_fans():
@@ -297,14 +333,8 @@ def collect_status():
     else:
         kbd_mode = "off"
 
-    thresh_raw = rd(f"{WMI_DIR}/charge_control_thresholds")
-    thresh = None
-    if thresh_raw:
-        parts = thresh_raw.split()
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            thresh = {"start": int(parts[0]), "end": int(parts[1])}
-
     bat_dir = find_battery_dir()
+    thresh = read_battery_thresholds(bat_dir)
     full = rd_float(f"{bat_dir}/energy_full") or rd_float(f"{bat_dir}/charge_full")
     design = rd_float(f"{bat_dir}/energy_full_design") or rd_float(f"{bat_dir}/charge_full_design")
     health_pct = min(100, round(full / design * 100)) if full and design and design > 0 else None
@@ -319,7 +349,6 @@ def collect_status():
 
     cam_path = find_camera_auth()
     ee = find_easyeffects()
-    choices_raw = rd(PROFILE_CHOICES_PATH, "") or ""
     fn_lock_val = rd_int(f"{WMI_DIR}/fn_lock_state")
 
     return {
@@ -347,10 +376,7 @@ def collect_status():
             "available": cam_path is not None,
             "enabled": rd_int(cam_path) == 1 if cam_path else None,
         },
-        "profile": {
-            "current": rd(PROFILE_PATH),
-            "choices": choices_raw.split() if choices_raw else [],
-        },
+        "profile": read_profile_status(),
         "audio": (
             {"presets": ee["presets"], "active": ee["active"]}
             if ee
@@ -404,7 +430,7 @@ def cmd_kbd(arg):
 def cmd_timeout(arg):
     sec = parse_timeout(arg)
     if sec is None or sec < 0 or sec > 65535:
-        print("Usage: magicbook-ctl timeout <0..65535|15s|1m|5m>", file=sys.stderr)
+        print("Usage: magicbook-ctl timeout <0..65535|15s|1m|5m> (suffixes s/m/h, max 65535 seconds)", file=sys.stderr)
         sys.exit(1)
     wr(f"{LED_DIR}/stop_timeout", sec)
 
@@ -424,7 +450,6 @@ def cmd_fnlock(arg):
 
 
 def cmd_battery(args):
-    path = f"{WMI_DIR}/charge_control_thresholds"
     if len(args) == 1 and args[0] in BATTERY_PRESETS:
         s, e = BATTERY_PRESETS[args[0]]
     elif len(args) == 2 and args[0].isdigit() and args[1].isdigit():
@@ -435,7 +460,7 @@ def cmd_battery(args):
     else:
         print("Usage: magicbook-ctl battery <home|office|travel|full|START END>", file=sys.stderr)
         sys.exit(1)
-    wr(path, f"{s} {e}")
+    write_battery_thresholds(s, e)
 
 
 def cmd_camera(arg):
@@ -455,14 +480,70 @@ def cmd_camera(arg):
     wr(path, val)
 
 
-def cmd_profile(arg):
-    if arg not in ("power-saver", "balanced", "performance"):
-        print("Usage: magicbook-ctl profile <power-saver|balanced|performance>", file=sys.stderr)
-        sys.exit(1)
+def parse_ppd_list(text):
+    profiles = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*\*?\s*([a-zA-Z0-9-]+):\s*$", line)
+        if m and m.group(1) not in profiles:
+            profiles.append(m.group(1))
+    return profiles
+
+
+def run_ppd(args):
+    try:
+        return subprocess.run(
+            ["powerprofilesctl", *args],
+            env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def read_profile_status():
+    current = None
+    choices = []
     if shutil.which("powerprofilesctl"):
-        r = subprocess.run(["powerprofilesctl", "set", arg], timeout=5)
-        if r.returncode == 0:
+        r = run_ppd(["get"])
+        if r is not None and r.returncode == 0 and r.stdout.strip():
+            current = r.stdout.strip()
+        r = run_ppd(["list"])
+        if r is not None and r.returncode == 0:
+            choices = parse_ppd_list(r.stdout)
+    if not current:
+        current = rd(PROFILE_PATH)
+    if not choices:
+        choices = (rd(PROFILE_CHOICES_PATH, "") or "").split()
+    return {"current": current, "choices": choices}
+
+
+def cmd_profile(arg):
+    sysfs_choices = (rd(PROFILE_CHOICES_PATH, "") or "").split()
+    if shutil.which("powerprofilesctl"):
+        r = run_ppd(["list"])
+        ppd_choices = parse_ppd_list(r.stdout) if r is not None and r.returncode == 0 else []
+        known = set(ppd_choices) | set(sysfs_choices) | set(PROFILE_NAMES)
+        if arg not in known:
+            print(f"Unknown power profile: {arg} (available: {', '.join(sorted(known))})", file=sys.stderr)
+            sys.exit(1)
+        r = run_ppd(["set", arg])
+        if r is not None and r.returncode == 0:
             return
+        reason = (r.stderr or r.stdout).strip() if r is not None else "powerprofilesctl failed to run"
+    else:
+        known = set(sysfs_choices) | set(PROFILE_NAMES)
+        if arg not in known:
+            print(f"Unknown power profile: {arg} (available: {', '.join(sorted(known))})", file=sys.stderr)
+            sys.exit(1)
+        reason = "power-profiles-daemon is unavailable"
+
+    if arg not in sysfs_choices:
+        print(
+            f"Cannot set profile '{arg}': {reason}. "
+            f"{PROFILE_PATH} accepts only: {', '.join(sysfs_choices) or 'none'}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     wr(PROFILE_PATH, arg)
 
 
@@ -486,11 +567,21 @@ def cmd_rate(arg):
         subprocess.run([sys.executable, helper, "--toggle-refresh-rate"], check=True, timeout=10)
         return
     if not arg.isdigit():
-        print("Usage: magicbook-ctl rate <60|120|165|cycle>", file=sys.stderr)
+        print("Usage: magicbook-ctl rate <Hz|cycle>", file=sys.stderr)
         sys.exit(1)
     disp = probe_display()
-    if not disp or arg not in disp["modes"]:
-        print(f"Refresh rate {arg} Hz is not available", file=sys.stderr)
+    if not disp:
+        print(
+            f"Cannot set {arg} Hz directly: magicbook-ctl rate <Hz> requires GNOME Mutter or KDE kscreen-doctor. "
+            "Use 'magicbook-ctl rate cycle' for wlr-randr/hyprctl/xrandr (and cycling via the helper).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if arg not in disp["modes"]:
+        print(
+            f"Refresh rate {arg} Hz is not available (supported: {', '.join(disp['modes'].keys())})",
+            file=sys.stderr,
+        )
         sys.exit(1)
     if disp["backend"] == "kscreen-doctor":
         subprocess.run(["kscreen-doctor", f"output.{disp['output']}.mode.{disp['modes'][arg]}"], check=True, timeout=5)
@@ -535,13 +626,13 @@ def main(argv):
             "Usage: magicbook-ctl <command> [args]\n"
             "  status [--json]\n"
             "  kbd <off|low|high|auto>\n"
-            "  timeout <seconds|15s|1m|5m>\n"
+            "  timeout <0..65535|15s|1m|5m> (suffixes s/m/h, max 65535 s)\n"
             "  fnlock <on|off|toggle>\n"
             "  battery <home|office|travel|full|START END>\n"
             "  camera <on|off|toggle>\n"
-            "  profile <power-saver|balanced|performance>\n"
+            "  profile <power-saver|balanced|performance|...> (choices from PPD/sysfs)\n"
             "  audio <standard|cinema|music|night>\n"
-            "  rate <60|120|165|cycle>"
+            "  rate <Hz|cycle> (<Hz> via Mutter/kscreen-doctor; cycle uses all helper backends)"
         )
         return 0
     cmd = argv[1]

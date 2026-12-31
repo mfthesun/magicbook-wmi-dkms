@@ -43,21 +43,54 @@ class TestHonorDraHelper(unittest.TestCase):
             os.unlink(p)
 
     def test_ladders_hysteresis(self):
-        def step(ladder, lux):
-            lo, hi, _ = HELPER.LADDERS[ladder]
-            if lux < lo or lux > hi:
-                for idx, (l_lo, l_hi, _) in enumerate(HELPER.LADDERS):
-                    if l_lo <= lux <= l_hi:
-                        return idx
-            return ladder
-
         ladder = 0
         for lux, exp in [(0, 60), (100, 60), (115, 30), (245, 30), (270, 0)]:
-            ladder = step(ladder, lux)
+            ladder = HELPER.select_ladder_step(ladder, lux)
             self.assertEqual(HELPER.LADDERS[ladder][2], exp)
         for lux, exp in [(300, 0), (250, 0), (235, 30), (100, 30), (85, 60), (0, 60)]:
-            ladder = step(ladder, lux)
+            ladder = HELPER.select_ladder_step(ladder, lux)
             self.assertEqual(HELPER.LADDERS[ladder][2], exp)
+        self.assertEqual(HELPER.select_ladder_step(0, 105), 0)
+        self.assertEqual(HELPER.select_ladder_step(1, 95), 1)
+
+    def test_parse_environ(self):
+        text = (
+            "WAYLAND_DISPLAY=wayland-1\n"
+            "DISPLAY=:0\n"
+            "PATH=/usr/bin\n"
+            "XAUTHORITY=/run/user/1000/xauth=abc\n"
+            "WAYLAND_DISPLAY=wayland-2\n"
+            "EMPTY=\n"
+            "NOEQUALS\n"
+        )
+        env = HELPER._parse_environ(text)
+        self.assertEqual(env, {
+            "WAYLAND_DISPLAY": "wayland-1",
+            "DISPLAY": ":0",
+            "XAUTHORITY": "/run/user/1000/xauth=abc",
+        })
+        self.assertEqual(HELPER._parse_environ(None), {})
+
+    def test_get_session_env_and_run_in_session(self):
+        fake_ok = mock.Mock(returncode=0, stdout=(
+            "WAYLAND_DISPLAY=wayland-1\nDISPLAY=:0\n"
+            "XAUTHORITY=/run/user/1000/xauth\nHYPRLAND_INSTANCE_SIGNATURE=abc\n"
+        ))
+        with mock.patch.object(HELPER.subprocess, "run", return_value=fake_ok) as run_m:
+            env = HELPER._get_session_env("denis", "/run/user/1000/bus")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-1")
+        self.assertEqual(env["DISPLAY"], ":0")
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/1000", run_m.call_args.args[0])
+
+        fake_run = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(HELPER, "_get_session_env", return_value={"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":0"}), \
+             mock.patch.object(HELPER.subprocess, "run", return_value=fake_run) as run_m:
+            HELPER._run_in_session("denis", "/run/user/1000/bus", ["notify-send", "hi"])
+        argv = run_m.call_args.args[0]
+        self.assertIn("WAYLAND_DISPLAY=wayland-1", argv)
+        self.assertIn("DISPLAY=:0", argv)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", argv)
+        self.assertEqual(argv[-2:], ["notify-send", "hi"])
 
     def test_select_next_mode(self):
         cands = [("m60", 60.0), ("m120", 120.0), ("m165", 165.0)]
@@ -159,7 +192,93 @@ class TestMagicBookCtl(unittest.TestCase):
         self.assertEqual(CTL.parse_timeout("0"), 0)
         self.assertEqual(CTL.parse_timeout("15s"), 15)
         self.assertEqual(CTL.parse_timeout("2m"), 120)
+        self.assertEqual(CTL.parse_timeout("18h"), 64800)
+        self.assertIsNone(CTL.parse_timeout("1d"))
         self.assertIsNone(CTL.parse_timeout("abc"))
+        self.assertIsNone(CTL.parse_timeout("15s junk"))
+        with mock.patch.object(CTL.sys, "exit", side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                CTL.cmd_timeout("19h")
+            with self.assertRaises(SystemExit):
+                CTL.cmd_timeout("1d")
+        CTL.cmd_timeout("1092m")
+        self.assertEqual(self._read(os.path.join(self.led, "stop_timeout")), "65520")
+
+    def test_parse_ppd_list_and_profile_status(self):
+        sample = (
+            "power-saver:\n"
+            "\tDriver:     none\n"
+            "* balanced:\n"
+            "\tDriver:     intel_pstate\n"
+            "  performance:\n"
+            "\tDriver:     intel_pstate\n"
+            "power-saver:\n"
+            "note: something else\n"
+        )
+        self.assertEqual(CTL.parse_ppd_list(sample), ["power-saver", "balanced", "performance"])
+        self.assertEqual(CTL.parse_ppd_list(""), [])
+        self.assertEqual(CTL.parse_ppd_list(None), [])
+
+        orig_choices_path = CTL.PROFILE_CHOICES_PATH
+        CTL.PROFILE_CHOICES_PATH = os.path.join(self.root, "platform_profile_choices")
+        self._write(CTL.PROFILE_CHOICES_PATH, "balanced performance\n")
+        try:
+            with mock.patch.object(CTL.shutil, "which", return_value=None):
+                st = CTL.read_profile_status()
+            self.assertEqual(st, {"current": "balanced", "choices": ["balanced", "performance"]})
+
+            ppd_responses = {
+                ("get",): mock.Mock(returncode=0, stdout="power-saver\n", stderr=""),
+                ("list",): mock.Mock(returncode=0, stdout=sample, stderr=""),
+            }
+            with mock.patch.object(CTL.shutil, "which", return_value="/usr/bin/powerprofilesctl"), \
+                 mock.patch.object(CTL, "run_ppd", side_effect=lambda a: ppd_responses.get(tuple(a))):
+                st = CTL.read_profile_status()
+            self.assertEqual(st["current"], "power-saver")
+            self.assertEqual(st["choices"], ["power-saver", "balanced", "performance"])
+
+            calls = []
+            def fake_ppd(args):
+                calls.append(list(args))
+                if args[0] == "list":
+                    return mock.Mock(returncode=0, stdout=sample, stderr="")
+                if args[0] == "set" and args[1] == "power-saver":
+                    return mock.Mock(returncode=1, stdout="", stderr="dbus error")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(CTL.shutil, "which", return_value="/usr/bin/powerprofilesctl"), \
+                 mock.patch.object(CTL, "run_ppd", side_effect=fake_ppd):
+                CTL.cmd_profile("balanced")
+                with self.assertRaises(SystemExit):
+                    CTL.cmd_profile("power-saver")
+            self.assertEqual(self._read(self.prof), "balanced")
+            self.assertIn(["set", "balanced"], calls)
+        finally:
+            CTL.PROFILE_CHOICES_PATH = orig_choices_path
+
+    def test_battery_fallback(self):
+        bat_dir = os.path.join(self.root, "BAT0")
+        os.makedirs(bat_dir)
+        self._write(os.path.join(bat_dir, "charge_control_start_threshold"), "40\n")
+        self._write(os.path.join(bat_dir, "charge_control_end_threshold"), "70\n")
+        os.unlink(f"{self.wmi}/charge_control_thresholds")
+
+        self.assertEqual(CTL.read_battery_thresholds(bat_dir), {"start": 40, "end": 70})
+        CTL.write_battery_thresholds(60, 80, bat_dir=bat_dir)
+        self.assertEqual(CTL.read_battery_thresholds(bat_dir), {"start": 60, "end": 80})
+        # start >= current end (80): end must be raised before writing start
+        order = []
+        orig_wr = CTL.wr
+        def tracking_wr(path, value):
+            order.append(os.path.basename(path))
+            orig_wr(path, value)
+        with mock.patch.object(CTL, "wr", side_effect=tracking_wr):
+            CTL.write_battery_thresholds(85, 95, bat_dir=bat_dir)
+        self.assertEqual(order, ["charge_control_end_threshold", "charge_control_start_threshold"])
+        self.assertEqual(CTL.read_battery_thresholds(bat_dir), {"start": 85, "end": 95})
+
+        self._write(f"{self.wmi}/charge_control_thresholds", "30 60\n")
+        self.assertEqual(CTL.read_battery_thresholds(bat_dir), {"start": 30, "end": 60})
 
     def test_commands_on_mock_sysfs(self):
         CTL.cmd_kbd("high")

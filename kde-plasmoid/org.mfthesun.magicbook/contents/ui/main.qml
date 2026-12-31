@@ -17,9 +17,20 @@ PlasmoidItem {
     property var st: null
     property bool missingCtl: false
     property string errorText: ""
+    property bool refreshInFlight: false
+    property bool refreshPending: false
 
     function tr(ru, en) {
         return root.isRu ? ru : en
+    }
+
+    function profileLabel(id) {
+        switch (id) {
+        case "power-saver": return tr("Энергосб.", "Saver")
+        case "balanced": return tr("Баланс", "Balanced")
+        case "performance": return tr("Произв.", "Perf.")
+        default: return id
+        }
     }
 
     function runCtl(args, callback) {
@@ -28,6 +39,8 @@ PlasmoidItem {
             if (exitCode === 127) {
                 root.missingCtl = true
                 root.st = null
+                if (callback)
+                    callback(exitCode, stdout, stderr)
                 return
             }
             root.missingCtl = false
@@ -44,16 +57,28 @@ PlasmoidItem {
     }
 
     function refresh() {
+        if (root.refreshInFlight) {
+            root.refreshPending = true
+            return
+        }
+        root.refreshInFlight = true
         runCtl("status --json", (exitCode, stdout, stderr) => {
-            if (exitCode !== 0) {
-                root.errorText = (stderr || stdout || "").trim()
-                return
+            root.refreshInFlight = false
+            if (exitCode !== 127) {
+                if (exitCode !== 0) {
+                    root.errorText = (stderr || stdout || "").trim()
+                } else {
+                    try {
+                        root.st = JSON.parse(stdout)
+                        root.errorText = ""
+                    } catch (e) {
+                        root.errorText = tr("Ошибка чтения JSON от magicbook-ctl", "Failed to parse JSON from magicbook-ctl")
+                    }
+                }
             }
-            try {
-                root.st = JSON.parse(stdout)
-                root.errorText = ""
-            } catch (e) {
-                root.errorText = tr("Ошибка чтения JSON от magicbook-ctl", "Failed to parse JSON from magicbook-ctl")
+            if (root.refreshPending) {
+                root.refreshPending = false
+                root.refresh()
             }
         })
     }
@@ -113,10 +138,14 @@ PlasmoidItem {
         engine: "executable"
         connectedSources: []
         property var handlers: ({})
+        property int seq: 0
 
         function run(cmd, cb) {
-            handlers[cmd] = cb
-            connectSource(cmd)
+            seq += 1
+            // Shell comment makes each source key unique without changing argv
+            const key = cmd + " # mbook-" + seq
+            handlers[key] = cb
+            connectSource(key)
         }
 
         onNewData: (source, data) => {
@@ -263,20 +292,22 @@ PlasmoidItem {
             // 5. Power profile
             PC3.Label {
                 visible: root.st !== null && root.st.profile && root.st.profile.current
+                         && (root.st.profile.choices || []).length > 0
                 text: tr("Профиль питания", "Power profile")
                 font.pointSize: Kirigami.Theme.smallFont.pointSize
                 opacity: 0.75
             }
             RowLayout {
                 visible: root.st !== null && root.st.profile && root.st.profile.current
+                         && (root.st.profile.choices || []).length > 0
                 Layout.fillWidth: true
                 spacing: 4
                 Repeater {
-                    model: [
-                        { id: "power-saver", label: tr("Энергосб.", "Saver") },
-                        { id: "balanced", label: tr("Баланс", "Balanced") },
-                        { id: "performance", label: tr("Произв.", "Perf.") }
-                    ]
+                    model: {
+                        const choices = (root.st && root.st.profile && root.st.profile.choices)
+                            ? root.st.profile.choices : []
+                        return choices.map(id => ({ id: id, label: root.profileLabel(id) }))
+                    }
                     delegate: PC3.Button {
                         required property var modelData
                         text: modelData.label
