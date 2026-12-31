@@ -173,11 +173,13 @@ class TestMagicBookCtl(unittest.TestCase):
         self._write(os.path.join(self.wmi, "fn_lock_state"), "0\n")
         self._write(os.path.join(self.wmi, "charge_control_thresholds"), "40 70\n")
         self._write(self.prof, "balanced\n")
-        self.orig = (CTL.LED_DIR, CTL.WMI_DIR, CTL.PROFILE_PATH)
+        self._write(os.path.join(self.root, "platform_profile_choices"), "balanced performance\n")
+        self.orig = (CTL.LED_DIR, CTL.WMI_DIR, CTL.PROFILE_PATH, CTL.PROFILE_CHOICES_PATH)
         CTL.LED_DIR, CTL.WMI_DIR, CTL.PROFILE_PATH = self.led, self.wmi, self.prof
+        CTL.PROFILE_CHOICES_PATH = os.path.join(self.root, "platform_profile_choices")
 
     def tearDown(self):
-        CTL.LED_DIR, CTL.WMI_DIR, CTL.PROFILE_PATH = self.orig
+        CTL.LED_DIR, CTL.WMI_DIR, CTL.PROFILE_PATH, CTL.PROFILE_CHOICES_PATH = self.orig
         self.td.cleanup()
 
     def _write(self, path, text):
